@@ -93,6 +93,27 @@ class Workbook(xmlwriter.XMLwriter):
         self.use_future_functions = options.get("use_future_functions", False)
         self.default_format_properties = options.get("default_format_properties", {})
 
+        # Formula group isolation.  When enabled the worksheet class is
+        # swapped for the validating subclass and close() checks every formula
+        # written by a grouped worksheet.  The option is parsed lazily to keep
+        # the base package import free of any subclass import cycles.
+        self.formula_groups = options.get("formula_groups", None)
+        self._formula_groups_enabled = self.formula_groups is not None
+        if self._formula_groups_enabled:
+            from .formula_groups import parse_formula_groups_config
+            from .formula_groups_workbook import FormulaGroupWorksheet
+
+            self.worksheet_class = FormulaGroupWorksheet
+            (
+                self._fg_group_map,
+                self._fg_config_errors,
+            ) = parse_formula_groups_config(self.formula_groups)
+            self._fg_defined_names = []
+        else:
+            self._fg_group_map = {}
+            self._fg_config_errors = []
+            self._fg_defined_names = []
+
         self.max_url_length = options.get("max_url_length", 2079)
         if self.max_url_length < 255:
             self.max_url_length = 2079
@@ -365,6 +386,9 @@ class Workbook(xmlwriter.XMLwriter):
         """
         # pylint: disable=raise-missing-from
         if not self.fileclosed:
+            if self._formula_groups_enabled:
+                self._fg_run_formula_group_validation()
+
             try:
                 self._store_workbook()
             except IOError as e:
@@ -581,7 +605,234 @@ class Workbook(xmlwriter.XMLwriter):
 
         self.defined_names.append([name, sheet_index, formula, False])
 
+        if self._formula_groups_enabled:
+            self._fg_record_defined_name(name, formula, sheet_index)
+
         return 0
+
+    def _fg_record_defined_name(self, name, formula, sheet_index):
+        # Track defined names in definition order.  The base class has
+        # already parsed "Sheet!name" (including quoted sheet names) into a
+        # sheet index; -1 denotes a global name.  Reuse that resolution
+        # instead of re-parsing the sheet prefix here.
+        if "!" in name:
+            short_name = name.rsplit("!", 1)[1]
+        else:
+            short_name = name
+
+        if sheet_index is None or sheet_index < 0:
+            scope = None
+        else:
+            scope = self.worksheets_objs[sheet_index].name.lower()
+
+        value = formula[1:] if formula.startswith("=") else formula
+        self._fg_defined_names.append(
+            (short_name.lower(), scope, value)
+        )
+
+    def _fg_run_formula_group_validation(self):
+        # Validate the full formula group contract before any part of the
+        # target file is created.  On failure the existing target file is
+        # left untouched and no new target file is created.
+        from .formula_groups import (
+            FormulaGroupError,
+            _SheetFormulaSummary,
+            parse_defined_name_value,
+        )
+        from .worksheet import CellArrayFormulaTuple, CellFormulaTuple
+
+        # Apply any pending revocations against the in-memory cell tables so
+        # that validation sees exactly the cells that will be written.  An
+        # overwritten formula whose replacement survives stays hidden; a
+        # revoked replacement simply leaves the cell empty.  This is a no-op
+        # when no batches are enabled or revoked, and the packager applies
+        # the same (idempotent) routine again afterwards.  In constant_memory
+        # mode rows are already streamed, so only live tables are touched.
+        if not self.constant_memory:
+            for worksheet in self.worksheets_objs:
+                registry = getattr(worksheet, "_batch_registry", None)
+                if registry is not None and registry.revoked_batches:
+                    worksheet._apply_revocable_batches()
+
+        errors = list(self._fg_config_errors)
+        errors.extend(self._fg_validate_sheet_membership())
+        if not errors:
+            errors.extend(
+                self._fg_validate_formulas(
+                    _SheetFormulaSummary,
+                    CellFormulaTuple,
+                    CellArrayFormulaTuple,
+                )
+            )
+        if not errors:
+            errors.extend(
+                self._fg_validate_defined_name_uses(parse_defined_name_value)
+            )
+
+        if errors:
+            self._fg_cleanup_temp_files()
+            message = errors[0]
+            if len(errors) > 1:
+                extra = len(errors) - 1
+                message += (
+                    f" (+{extra} further formula group error"
+                    f"{'s' if extra > 1 else ''})"
+                )
+            raise FormulaGroupError(message)
+
+    def _fg_validate_sheet_membership(self):
+        errors = []
+        actual_names = {
+            worksheet.name.lower()
+            for worksheet in self.worksheets_objs
+            if not isinstance(worksheet, Chartsheet)
+        }
+        for key in self._fg_group_map:
+            if key not in actual_names:
+                errors.append(
+                    f"Formula group references worksheet '{key}' which has "
+                    "not been added as a normal worksheet"
+                )
+        return errors
+
+    def _fg_grouped_worksheets(self):
+        for worksheet in self.worksheets_objs:
+            if isinstance(worksheet, Chartsheet):
+                continue
+            if worksheet.name.lower() in self._fg_group_map:
+                yield worksheet
+
+    def _fg_validate_formulas(
+        self,
+        summary_class,
+        formula_tuple,
+        array_tuple,
+    ):
+        errors = []
+        for worksheet in self._fg_grouped_worksheets():
+            if worksheet.constant_memory:
+                # The final row never triggers another row transition, so
+                # flush it explicitly.  Earlier rows were parsed as they were
+                # written by FormulaGroupWorksheet._write_single_row().
+                worksheet._fg_parse_row(worksheet.previous_row)
+                summary = worksheet._fg_summary
+            else:
+                # Scan the final cell table.  A formula that was overwritten
+                # before close no longer has a formula tuple and is skipped.
+                summary = summary_class(worksheet.name)
+                for row in worksheet.table.values():
+                    for cell in row.values():
+                        if isinstance(cell, formula_tuple):
+                            summary.record(
+                                cell.formula,
+                                "ordinary",
+                                None,
+                                self._fg_group_map,
+                            )
+                        elif isinstance(cell, array_tuple):
+                            kind = (
+                                "dynamic array"
+                                if cell.atype == "dynamic"
+                                else "array"
+                            )
+                            summary.record(
+                                cell.formula,
+                                kind,
+                                None,
+                                self._fg_group_map,
+                            )
+                worksheet._fg_summary = summary
+
+            if summary.first_error is not None:
+                errors.append(summary.first_error)
+        return errors
+
+    def _fg_validate_defined_name_uses(self, parse_defined_name_value):
+        errors = []
+
+        # Local names take precedence over global names.  A scope that ends
+        # up with more than one same-named definition is a violation.
+        local_defs = {}
+        global_defs = {}
+        for name_lower, scope, value in self._fg_defined_names:
+            if scope is None:
+                global_defs.setdefault(name_lower, []).append(value)
+            else:
+                local_defs.setdefault((scope, name_lower), []).append(value)
+
+        def resolve(sheet_name_lower, name_lower):
+            # Local/worksheet names are checked first; if the name exists in
+            # the worksheet scope the global scope is not consulted at all.
+            local = local_defs.get((sheet_name_lower, name_lower))
+            if local is not None:
+                return local
+            return global_defs.get(name_lower)
+
+        validated = set()
+
+        for worksheet in self._fg_grouped_worksheets():
+            sheet_lower = worksheet.name.lower()
+            group_index = self._fg_group_map[sheet_lower]
+            for name_lower in sorted(worksheet._fg_summary.defined_names):
+                definitions = resolve(sheet_lower, name_lower)
+                if definitions is None:
+                    errors.append(
+                        f"Formula uses undefined name '{name_lower}' on "
+                        f"worksheet '{worksheet.name}'"
+                    )
+                    continue
+                if len(definitions) != 1:
+                    errors.append(
+                        f"Name '{name_lower}' has {len(definitions)} "
+                        "definitions in the resolved scope; exactly one is "
+                        "required"
+                    )
+                    continue
+
+                cache_key = (sheet_lower, name_lower)
+                if cache_key in validated:
+                    continue
+                validated.add(cache_key)
+
+                value = definitions[0]
+                target_sheet, value_error = parse_defined_name_value(value)
+                if value_error is not None:
+                    errors.append(
+                        f"Defined name '{name_lower}' is invalid: "
+                        f"{value_error}"
+                    )
+                    continue
+
+                target_group = self._fg_group_map.get(target_sheet.lower())
+                if target_group != group_index:
+                    errors.append(
+                        f"Defined name '{name_lower}' used on worksheet "
+                        f"'{worksheet.name}' refers to sheet "
+                        f"'{target_sheet}' outside its formula group"
+                    )
+        return errors
+
+    def _fg_cleanup_temp_files(self):
+        # Remove constant_memory row temp files so a failed close leaves no
+        # scratch data behind.  The target xlsx is never opened on this path.
+        for worksheet in self.worksheets_objs:
+            if not getattr(worksheet, "constant_memory", False):
+                continue
+            filename = getattr(worksheet, "row_data_filename", None)
+            handle = getattr(worksheet, "row_data_fh", None)
+            if handle is not None and not getattr(
+                worksheet, "row_data_fh_closed", False
+            ):
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+                worksheet.row_data_fh_closed = True
+            if filename and os.path.exists(filename):
+                try:
+                    os.remove(filename)
+                except OSError:
+                    pass
 
     def worksheets(self):
         """
@@ -854,10 +1105,72 @@ class Workbook(xmlwriter.XMLwriter):
 
         worksheet._initialize(init_data)
 
+        if self._formula_groups_enabled:
+            if hasattr(worksheet, "_fg_initialize"):
+                worksheet._fg_initialize()
+            else:
+                # A user supplied worksheet class that does not derive from
+                # FormulaGroupWorksheet.  Attach the same constant_memory row
+                # capture hooks dynamically so group validation still works;
+                # the normal (non streaming) path needs no per-instance hook.
+                self._fg_attach_hooks(worksheet)
+
         self.worksheets_objs.append(worksheet)
         self.sheetnames[name] = worksheet
 
         return worksheet
+
+    def _fg_attach_hooks(self, worksheet):
+        from .formula_groups import _SheetFormulaSummary
+        from .formula_groups_workbook import FormulaGroupWorksheet
+        from .worksheet import (
+            CellArrayFormulaTuple,
+            CellFormulaTuple,
+        )
+
+        if worksheet.name.lower() not in self._fg_group_map:
+            return
+
+        worksheet._fg_enabled = True
+        worksheet._fg_group_map = self._fg_group_map
+        worksheet._fg_summary = _SheetFormulaSummary(worksheet.name)
+
+        if not worksheet.constant_memory:
+            return
+
+        original_write_single_row = worksheet._write_single_row
+
+        def _write_single_row(current_row_num=0, _self=worksheet):
+            FormulaGroupWorksheet._fg_parse_row(_self, _self.previous_row)
+            return original_write_single_row(current_row_num)
+
+        def _fg_parse_row(row_num, _self=worksheet):
+            row_table = _self.table.get(row_num)
+            if not row_table:
+                return
+            for cell in row_table.values():
+                if isinstance(cell, CellFormulaTuple):
+                    _self._fg_summary.record(
+                        cell.formula,
+                        "ordinary",
+                        None,
+                        _self._fg_group_map,
+                    )
+                elif isinstance(cell, CellArrayFormulaTuple):
+                    kind = (
+                        "dynamic array"
+                        if cell.atype == "dynamic"
+                        else "array"
+                    )
+                    _self._fg_summary.record(
+                        cell.formula,
+                        kind,
+                        None,
+                        _self._fg_group_map,
+                    )
+
+        worksheet._fg_parse_row = _fg_parse_row
+        worksheet._write_single_row = _write_single_row
 
     def _check_sheetname(self, sheetname, is_chartsheet=False):
         # Check for valid worksheet names. We check the length, if it contains

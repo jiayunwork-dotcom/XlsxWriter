@@ -1,3 +1,13 @@
+Unreleased
+----------
+
+* Added a ``formula_groups`` Workbook constructor option which enforces that
+  the formulas written by a configured set of worksheets only reference
+  worksheets in the same group.  The restricted formula grammar, defined name
+  rules and the ``ValueError`` raised by ``close()`` are described in
+  :ref:`formula_groups`.
+
+
 Release 3.2.5 - June 17 2025
 ----------------------------
 

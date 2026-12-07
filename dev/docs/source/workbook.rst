@@ -172,6 +172,45 @@ The constructor options are:
 
       workbook = xlsxwriter.Workbook(filename, {'date_1904': True})
 
+* **formula_groups**: Restrict the formulas written by a set of worksheets
+  so that they may only reference other worksheets in the same group.  The
+  option value is a non-empty tuple of groups, where each group is itself a
+  non-empty tuple of worksheet names.  Worksheet names are matched case
+  insensitively, a worksheet may appear in at most one group, and every named
+  worksheet must have been added as a normal (non-chart) worksheet by the
+  time the workbook is closed::
+
+      workbook = xlsxwriter.Workbook(
+          filename,
+          {'formula_groups': (('Summary', 'Inputs'), ('Internal',))},
+      )
+
+  When the option is enabled, every ordinary, array and dynamic array formula
+  finally written by a listed worksheet is validated when :func:`close()` is
+  called.  A formula may only contain decimal integers, A1 cell or rectangular
+  range references (with optional ``$`` markers), defined names, the ``+ - *
+  /`` operators, parentheses and the ``SUM``, ``MIN`` and ``MAX`` functions.
+  A reference without an explicit sheet name points at the worksheet the
+  formula is written on; the end of a range cannot repeat the sheet name and
+  inherits it from the range start.  Any referenced worksheet must belong to
+  the same group as the formula's worksheet.
+
+  Defined names created with :func:`define_name` are resolved worksheet-local
+  first and then workbook-global.  The scope that matches must contain exactly
+  one definition of the name, and its value must be a sheet qualified cell or
+  range that points inside the same group.  A formula that is overwritten
+  before it is written is not checked.  Definitions may be added after the
+  last row is written, including in ``constant_memory`` mode, and the set of
+  definitions present at :func:`close()` time is what matters.
+
+  If the configuration, a formula or a defined name violates these rules
+  :func:`close()` raises a ``ValueError``.  The target file is not created,
+  and if a file with that name already existed it is left unchanged.
+  Worksheets that are not listed in any group, and workbooks created without
+  the option, behave exactly as before.
+
+  See :ref:`formula_groups` for a fuller explanation and examples.
+
 When specifying a filename it is recommended that you use an ``.xlsx``
 extension or Excel will generate a warning when opening the file.
 
