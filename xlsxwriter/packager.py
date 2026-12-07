@@ -103,6 +103,9 @@ class Packager:
         self.num_comment_files = 0
         self.named_ranges = []
         self.filenames = []
+        # Optional list on the Workbook used to track on-disk temp files so
+        # they can be cleaned up if close() fails and is retried.
+        self.tempfile_tracker = None
 
     ###########################################################################
     #
@@ -117,6 +120,10 @@ class Packager:
     def _set_in_memory(self, in_memory):
         # Set the optional 'in_memory' mode.
         self.in_memory = in_memory
+
+    def _set_tempfile_tracker(self, tracker):
+        # Set a list used to track on-disk temporary files for cleanup.
+        self.tempfile_tracker = tracker
 
     def _add_workbook(self, workbook):
         # Add the Excel::Writer::XLSX::Workbook object to the package.
@@ -174,6 +181,8 @@ class Packager:
         else:
             (fd, os_filename) = tempfile.mkstemp(dir=self.tmpdir)
             os.close(fd)
+            if self.tempfile_tracker is not None:
+                self.tempfile_tracker.append(os_filename)
 
         self.filenames.append((os_filename, xml_filename, False))
 

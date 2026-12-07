@@ -1,3 +1,18 @@
+Unreleased
+----------
+
+* Changed ``Workbook.close()`` so that when writing to a filename the new XLSX
+  is assembled in a temporary file and atomically moved into place only once
+  it is fully written. A failed ``close()`` therefore no longer truncates an
+  existing workbook (and a target that didn't exist stays absent until the new
+  file is complete), and the same Workbook can be fixed and ``close()`` called
+  again. This covers both normal and ``constant_memory`` mode; workbooks
+  writing to a file-like object retain their previous behavior. Temporary
+  files created by the failed or successful store, including any
+  ``constant_memory`` row data files and files in the configured ``tmpdir`` or
+  the target directory, are cleaned up.
+
+
 Release 3.2.5 - June 17 2025
 ----------------------------
 

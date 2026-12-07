@@ -134,5 +134,24 @@ class SharedStringTable:
 
     def _sort_string_data(self):
         """ " Sort the shared string data and convert from dict to list."""
+        # Keep the string-to-index mapping in place as well as building the
+        # sorted array. Clearing it would make strings added by a retried
+        # close() (or chart cache lookups after a failed close) restart their
+        # indices at 0 and collide with the cell indices already stored.
         self.string_array = sorted(self.string_table, key=self.string_table.__getitem__)
-        self.string_table = {}
+
+    def _snapshot(self):
+        # Capture the table state so a failed close() can be retried without
+        # a revocation rebuild or the sort above leaking into the retry.
+        return {
+            "count": self.count,
+            "unique_count": self.unique_count,
+            "string_table": dict(self.string_table),
+            "string_array": list(self.string_array),
+        }
+
+    def _restore(self, snapshot):
+        self.count = snapshot["count"]
+        self.unique_count = snapshot["unique_count"]
+        self.string_table = dict(snapshot["string_table"])
+        self.string_array = list(snapshot["string_array"])

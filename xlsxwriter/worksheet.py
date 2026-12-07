@@ -219,6 +219,28 @@ class RevocableBatchRegistry:
             raise ValueError("Batch name must be a non-empty string")
         return batch
 
+    def _snapshot(self):
+        # Capture the registry state so a failed workbook close() can be
+        # retried without the revocation mutations leaking into the retry.
+        return {
+            "enabled": self.enabled,
+            "batch_names": set(self.batch_names),
+            "revoked_batches": set(self.revoked_batches),
+            "value_owners": dict(self.value_owners),
+            "link_owners": dict(self.link_owners),
+            "comment_owners": dict(self.comment_owners),
+            "revoked_value_keys": set(self.revoked_value_keys),
+        }
+
+    def _restore(self, snapshot):
+        self.enabled = snapshot["enabled"]
+        self.batch_names = snapshot["batch_names"]
+        self.revoked_batches = snapshot["revoked_batches"]
+        self.value_owners = snapshot["value_owners"]
+        self.link_owners = snapshot["link_owners"]
+        self.comment_owners = snapshot["comment_owners"]
+        self.revoked_value_keys = snapshot["revoked_value_keys"]
+
 
 # XML fragments in constant_memory row data.  Batch-tagged strings are always
 # written as inline strings and are the only cells filtered during revocation.
@@ -4866,6 +4888,11 @@ class Worksheet(xmlwriter.XMLwriter):
             # Set as the worksheet filehandle until the file is assembled.
             self.fh = self.row_data_fh
 
+            # Register the file with the workbook so it is cleaned up on
+            # close() (including failed and retried close() calls).
+            if self._workbook is not None:
+                self._workbook._row_data_filenames.append(filename)
+
     def _assemble_xml_file(self):
         # Assemble and write the XML file.
 
@@ -6063,13 +6090,55 @@ class Worksheet(xmlwriter.XMLwriter):
             self.row_data_fh_closed = True
 
     def _opt_reopen(self):
-        # Reopen the row data filehandle in constant_memory mode.
+        # Reopen the row data filehandle in constant_memory mode if it was
+        # previously closed. Used by the packager while assembling the
+        # worksheet and by user code that calls _opt_close()/_opt_reopen()
+        # explicitly.
         if self.row_data_fh_closed:
             filename = self.row_data_filename
             # pylint: disable=consider-using-with
             self.row_data_fh = open(filename, mode="a+", encoding="utf-8")
+            self.row_data_fh.seek(0, os.SEEK_END)
             self.row_data_fh_closed = False
             self.fh = self.row_data_fh
+
+    def _opt_reopen_for_retry(self):
+        # Reopen the row data file after a failed Workbook close() so more
+        # rows can be written and close() retried. Assembly may have left the
+        # handle open at the end of the file (or closed), so close it first
+        # and reopen in append mode: this preserves every row already
+        # persisted and positions new writes after the existing ones.
+        if not self.constant_memory or self.row_data_filename is None:
+            return
+
+        if not self.row_data_fh_closed:
+            self.row_data_fh.close()
+            self.row_data_fh_closed = True
+
+        self._opt_reopen()
+
+    def _flush_pending_row_for_retry(self):
+        # Persist a row still held in memory when a close() fails before the
+        # packager got a chance to flush it (the packager normally calls
+        # _write_single_row() while assembling the worksheet). Only a row
+        # with actual cell data is written here: formatting-only rows are
+        # regenerated from set_rows during assembly and must not be emitted
+        # twice.
+        if not self.constant_memory or self.row_data_fh_closed:
+            return
+
+        if not self.table:
+            return
+
+        pending_row = self.previous_row
+        if self.table.get(pending_row):
+            self._write_single_row()
+            self.row_data_fh.flush()
+            # The pending row is now persisted and the in-memory table was
+            # cleared by _write_single_row(). Advance previous_row so a row
+            # added before retrying close() is treated as a new row rather
+            # than re-flushing the row just written.
+            self.previous_row = pending_row + 1
 
     def _set_icon_props(self, total_icons, user_props=None):
         # Set the sub-properties for icons.
@@ -6415,8 +6484,12 @@ class Worksheet(xmlwriter.XMLwriter):
         else:
             self._xml_start_tag("sheetData")
 
-            # Rewind the filehandle that was used for temp row data.
+            # Rewind the filehandle that was used for temp row data. Flush
+            # buffered row fragments first so they are visible when the file
+            # is read back here, and so a failed close() can reopen the file
+            # and retry without losing any of the written rows.
             buff_size = 65536
+            self.row_data_fh.flush()
             self.row_data_fh.seek(0)
 
             revoked_keys = self._batch_registry.revoked_value_keys
@@ -6429,8 +6502,16 @@ class Worksheet(xmlwriter.XMLwriter):
                     self.fh.write(data)
                     data = self.row_data_fh.read(buff_size)
 
+            # The row data file is retained (rather than removed here) so
+            # that a failed close() can be retried. Position the handle back
+            # at the end of the existing row data: it is reopened in append
+            # mode after a failure, and any rows added before retrying must
+            # follow the rows already persisted here.
+            self.row_data_fh.seek(0, os.SEEK_END)
+
+            # The Workbook removes the file once the store succeeds.
             self.row_data_fh.close()
-            os.unlink(self.row_data_filename)
+            self.row_data_fh_closed = True
 
             self._xml_end_tag("sheetData")
 

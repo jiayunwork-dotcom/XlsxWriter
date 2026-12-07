@@ -11,7 +11,9 @@
 import operator
 import os
 import re
+import tempfile
 import time
+from collections import defaultdict
 from datetime import datetime, timezone
 from decimal import Decimal
 from fractions import Fraction
@@ -34,6 +36,7 @@ from .chart_stock import ChartStock
 from .chartsheet import Chartsheet
 from .exceptions import (
     DuplicateWorksheetName,
+    EmptyChartSeries,
     FileCreateError,
     FileSizeError,
     InvalidWorksheetName,
@@ -107,6 +110,16 @@ class Workbook(xmlwriter.XMLwriter):
         self.fileclosed = 0
         self.filehandle = None
         self.internal_fh = 0
+        # Temporary files created while storing the workbook so that they can
+        # be cleaned up if close() fails and retried, or after a successful
+        # close. The list is reset at the start of each close() attempt.
+        self._close_temp_filenames = []
+        # constant_memory worksheet row data files, which live across
+        # close() attempts and are only removed once the workbook is closed.
+        self._row_data_filenames = []
+        # The staged xlsx file used when writing to a filename so that the
+        # target file is only replaced once the new file is fully written.
+        self._staged_filename = None
         self.sheet_name = "Sheet"
         self.chart_name = "Chart"
         self.sheetname_count = 0
@@ -362,28 +375,128 @@ class Workbook(xmlwriter.XMLwriter):
         Returns:
             Nothing.
 
+        If the workbook was created with a filename then the new XLSX is
+        assembled in a temporary file and only moved into place once it has
+        been written completely. As a result an existing file at the target
+        path is left byte-for-byte untouched if ``close()`` raises an
+        exception, and a path that didn't exist before stays absent until the
+        new workbook is fully readable. This means ``close()`` can be called
+        again after fixing the cause of the failure, for example after
+        adding a missing chart series with
+        :func:`chart.add_series()` or removing a directory that blocks the
+        target path::
+
+            workbook = xlsxwriter.Workbook("report.xlsx")
+            worksheet = workbook.add_worksheet()
+            chart = workbook.add_chart({"type": "line"})
+            worksheet.insert_chart("E2", chart)
+
+            try:
+                workbook.close()
+            except xlsxwriter.exceptions.EmptyChartSeries:
+                # The previous report.xlsx, if any, is still intact. Fix the
+                # chart and retry the same workbook.
+                chart.add_series({"values": "=Sheet1!$A$1:$A$2"})
+                workbook.close()
+
+        Data added to the worksheets after a failed attempt is included in
+        the retried file alongside everything written before the failure.
+
+        Raises:
+            FileCreateError: An I/O error occurred while creating the xlsx
+                file. Any pre-existing target file is preserved.
+            EmptyChartSeries: A chart was added without a data series.
+            FileSizeError: The filesize would require ZIP64 extensions.
+
         """
         # pylint: disable=raise-missing-from
         if not self.fileclosed:
             try:
                 self._store_workbook()
             except IOError as e:
+                self._cleanup_temp_files()
                 raise FileCreateError(e)
             except LargeZipFile:
+                self._cleanup_temp_files()
                 raise FileSizeError(
                     "Filesize would require ZIP64 extensions. "
                     "Use workbook.use_zip64()."
                 )
+            except Exception:
+                # Any other failure (such as EmptyChartSeries) must also
+                # leave the target path untouched and remove files produced
+                # by this close() attempt so that close() can be retried.
+                self._cleanup_temp_files()
+                raise
 
             self.fileclosed = True
 
-            # Ensure all constant_memory temp files are closed.
+            # Ensure all constant_memory temp files are closed and removed.
             if self.constant_memory:
                 for worksheet in self.worksheets():
                     worksheet._opt_close()
 
+            # Remove any temporary files left behind by this workbook.
+            self._cleanup_temp_files()
+
         else:
             warn("Calling close() on already closed file.")
+
+    def _cleanup_temp_files(self):
+        # Remove the temporary files created by the most recent close()
+        # attempt: packager sub-files and the staged xlsx file. Failures are
+        # ignored so that one stale or already-removed file doesn't prevent
+        # the rest from being cleaned.
+        for filename in self._close_temp_filenames:
+            try:
+                os.remove(filename)
+            except OSError:
+                pass
+
+        self._close_temp_filenames = []
+        self._staged_filename = None
+
+        if self.fileclosed:
+            # The workbook is fully stored so the constant_memory row data
+            # files are no longer needed.
+            for filename in self._row_data_filenames:
+                try:
+                    os.remove(filename)
+                except OSError:
+                    pass
+
+            self._row_data_filenames = []
+        elif self.constant_memory:
+            # The store failed. Put every constant_memory worksheet back into
+            # a writable state for a retry:
+            #
+            # 1. If assembly never ran (the failure happened early, for
+            #    example in the chart validation) the most recent row may
+            #    still be held only in memory, so persist any pending data
+            #    row into the row data file first.
+            # 2. Reopen the persisted row file in append mode. Rows written
+            #    before the failure stay on disk and rows added before
+            #    retrying are appended after them.
+            surviving_filenames = []
+            for worksheet in self.worksheets():
+                if not worksheet.row_data_fh_closed:
+                    worksheet._flush_pending_row_for_retry()
+
+                worksheet._opt_reopen_for_retry()
+                if (
+                    worksheet.row_data_filename is not None
+                    and not worksheet.row_data_fh_closed
+                ):
+                    surviving_filenames.append(worksheet.row_data_filename)
+
+            for filename in self._row_data_filenames:
+                if filename not in surviving_filenames:
+                    try:
+                        os.remove(filename)
+                    except OSError:
+                        pass
+
+            self._row_data_filenames = surviving_filenames
 
     def set_size(self, width, height):
         """
@@ -714,16 +827,9 @@ class Workbook(xmlwriter.XMLwriter):
 
     def _store_workbook(self):
         # pylint: disable=consider-using-with
-        # Create the xlsx/zip file.
-        try:
-            xlsx_file = ZipFile(
-                self.filename,
-                "w",
-                compression=ZIP_DEFLATED,
-                allowZip64=self.allow_zip64,
-            )
-        except IOError as e:
-            raise e
+        # Reset the per-close temporary file tracking.
+        self._close_temp_filenames = []
+        self._staged_filename = None
 
         # Assemble worksheets into a workbook.
         packager = self._get_packager()
@@ -748,73 +854,303 @@ class Workbook(xmlwriter.XMLwriter):
                 if sheet.vba_codename is None:
                     sheet.set_vba_name()
 
-        # Apply any batch revocations before the shared string table is
-        # compacted and before comments/hyperlinks are prepared.
-        self._prepare_revocable_batches()
+        # Snapshot the state that the preparation steps mutate so it can be
+        # restored on failure, keeping close() retryable.
+        state = self._snapshot_prepare_state()
 
-        # Convert the SST strings data structure.
-        self._prepare_sst_string_data()
+        try:
+            # Apply any batch revocations before the shared string table is
+            # compacted and before comments/hyperlinks are prepared.
+            self._prepare_revocable_batches()
 
-        # Prepare the worksheet VML elements such as comments and buttons.
-        self._prepare_vml()
+            # Convert the SST strings data structure.
+            self._prepare_sst_string_data()
 
-        # Set the defined names for the worksheets such as Print Titles.
-        self._prepare_defined_names()
+            # Prepare the worksheet VML elements such as comments and buttons.
+            self._prepare_vml()
 
-        # Prepare the drawings, charts and images.
-        self._prepare_drawings()
+            # Set the defined names for the worksheets such as Print Titles.
+            self._prepare_defined_names()
 
-        # Add cached data to charts.
-        self._add_chart_data()
+            # Prepare the drawings, charts and images. This also removes
+            # charts that were created but not inserted into a worksheet.
+            self._prepare_drawings()
 
-        # Prepare the worksheet tables.
-        self._prepare_tables()
+            # Validate the remaining charts before any package files are
+            # created so a failed close() can be fixed and retried without
+            # leaving temporary files or partial output behind.
+            self._check_chart_series()
 
-        # Prepare the metadata file links.
-        self._prepare_metadata()
+            # Add cached data to charts.
+            self._add_chart_data()
 
-        # Package the workbook.
-        packager._add_workbook(self)
-        packager._set_tmpdir(self.tmpdir)
-        packager._set_in_memory(self.in_memory)
-        xml_files = packager._create_package()
+            # Prepare the worksheet tables.
+            self._prepare_tables()
 
-        # Free up the Packager object.
-        packager = None
+            # Prepare the metadata file links.
+            self._prepare_metadata()
 
-        # Add XML sub-files to the Zip file with their Excel filename.
-        for file_id, file_data in enumerate(xml_files):
-            os_filename, xml_filename, is_binary = file_data
+            # Package the workbook.
+            packager._add_workbook(self)
+            packager._set_tmpdir(self.tmpdir)
+            packager._set_in_memory(self.in_memory)
+            packager._set_tempfile_tracker(self._close_temp_filenames)
+            xml_files = packager._create_package()
 
-            if self.in_memory:
-                # Set sub-file timestamp to Excel's timestamp of 1/1/1980.
-                zipinfo = ZipInfo(xml_filename, (1980, 1, 1, 0, 0, 0))
+            # Free up the Packager object.
+            packager = None
 
-                # Copy compression type from parent ZipFile.
-                zipinfo.compress_type = xlsx_file.compression
+            xlsx_file, staged_filename = self._open_xlsx_file()
+            self._staged_filename = staged_filename
 
-                if is_binary:
-                    xlsx_file.writestr(zipinfo, os_filename.getvalue())
+            # Add XML sub-files to the Zip file with their Excel filename.
+            for file_id, file_data in enumerate(xml_files):
+                os_filename, xml_filename, is_binary = file_data
+
+                if self.in_memory:
+                    # Set sub-file timestamp to Excel's timestamp of 1/1/1980.
+                    zipinfo = ZipInfo(xml_filename, (1980, 1, 1, 0, 0, 0))
+
+                    # Copy compression type from parent ZipFile.
+                    zipinfo.compress_type = xlsx_file.compression
+
+                    if is_binary:
+                        xlsx_file.writestr(
+                            zipinfo, os_filename.getvalue()
+                        )
+                    else:
+                        xlsx_file.writestr(
+                            zipinfo,
+                            os_filename.getvalue().encode("utf-8"),
+                        )
                 else:
-                    xlsx_file.writestr(zipinfo, os_filename.getvalue().encode("utf-8"))
-            else:
-                # The sub-files are tempfiles on disk, i.e, not in memory.
+                    # The sub-files are tempfiles on disk, i.e, not in memory.
 
-                # Set sub-file timestamp to 31/1/1980 due to portability
-                # issues setting it to Excel's timestamp of 1/1/1980.
-                timestamp = time.mktime((1980, 1, 31, 0, 0, 0, 0, 0, -1))
-                os.utime(os_filename, (timestamp, timestamp))
+                    # Set sub-file timestamp to 31/1/1980 due to portability
+                    # issues setting it to Excel's timestamp of 1/1/1980.
+                    timestamp = time.mktime(
+                        (1980, 1, 31, 0, 0, 0, 0, 0, -1)
+                    )
+                    os.utime(os_filename, (timestamp, timestamp))
 
-                try:
-                    xlsx_file.write(os_filename, xml_filename)
-                    os.remove(os_filename)
-                except LargeZipFile as e:
-                    # Close open temp files on zipfile.LargeZipFile exception.
-                    for i in range(file_id, len(xml_files) - 1):
-                        os.remove(xml_files[i][0])
-                    raise e
+                    try:
+                        xlsx_file.write(os_filename, xml_filename)
+                        os.remove(os_filename)
+                    except LargeZipFile as e:
+                        # Close open temp files on zipfile.LargeZipFile
+                        # exception. The remaining files are also removed by
+                        # the close() cleanup, but close them here as well.
+                        for i in range(file_id, len(xml_files) - 1):
+                            try:
+                                os.remove(xml_files[i][0])
+                            except OSError:
+                                pass
+                        xlsx_file.close()
+                        raise e
 
-        xlsx_file.close()
+            xlsx_file.close()
+
+            # The zip file is complete and readable. Replace the target only
+            # now, so an existing file is never overwritten by a partial file.
+            if staged_filename is not None:
+                os.replace(staged_filename, self.filename)
+                self._staged_filename = None
+                if staged_filename in self._close_temp_filenames:
+                    self._close_temp_filenames.remove(staged_filename)
+
+        except Exception:
+            # Restore the mutable preparation state so the workbook can be
+            # modified and closed again.
+            self._restore_prepare_state(state)
+            raise
+
+    def _check_chart_series(self):
+        # Raise EmptyChartSeries before any package files are created so the
+        # error can be fixed and close() retried without leaving temporary
+        # files or partial output behind.
+        chart_index = 1
+        for chart in self.charts:
+            if not chart.series:
+                raise EmptyChartSeries(
+                    f"Chart{chart_index} must contain at least one "
+                    f"data series. See chart.add_series()."
+                )
+            chart_index += 1
+
+    def _open_xlsx_file(self):
+        # Open the destination zip file. When writing to a filename (or a
+        # path-like object) the output is staged in a temporary file in the
+        # same directory as the target and atomically replaced into place once
+        # it is complete, so a failed write never truncates an existing
+        # workbook. File-like objects are written to directly as before.
+        if not isinstance(self.filename, (str, os.PathLike)):
+            xlsx_file = ZipFile(
+                self.filename,
+                "w",
+                compression=ZIP_DEFLATED,
+                allowZip64=self.allow_zip64,
+            )
+            return xlsx_file, None
+
+        target_path = os.path.abspath(os.fspath(self.filename))
+        target_dir = os.path.dirname(target_path)
+        fd, staged_filename = tempfile.mkstemp(
+            prefix=".xlsxwriter-", suffix=".tmp", dir=target_dir
+        )
+        os.close(fd)
+        self._close_temp_filenames.append(staged_filename)
+
+        try:
+            xlsx_file = ZipFile(
+                staged_filename,
+                "w",
+                compression=ZIP_DEFLATED,
+                allowZip64=self.allow_zip64,
+            )
+        except IOError:
+            try:
+                os.remove(staged_filename)
+            except OSError:
+                pass
+            self._close_temp_filenames.remove(staged_filename)
+            raise
+
+        return xlsx_file, staged_filename
+
+    def _snapshot_prepare_state(self):
+        # Capture workbook and worksheet state that the preparation steps in
+        # _store_workbook() mutate, so it can be restored if storing fails.
+        worksheets = self.worksheets()
+
+        state = {
+            "workbook": {
+                "defined_names": list(self.defined_names),
+                "named_ranges": list(self.named_ranges),
+                "charts": list(self.charts),
+                "drawings": list(self.drawings),
+                "drawing_count": self.drawing_count,
+                "num_vml_files": self.num_vml_files,
+                "num_comment_files": self.num_comment_files,
+                "image_types": dict(self.image_types),
+                "images": list(self.images),
+                "has_comments": self.has_comments,
+                "has_metadata": self.has_metadata,
+                "has_embedded_images": self.has_embedded_images,
+                "has_dynamic_functions": self.has_dynamic_functions,
+                "has_embedded_descriptions": self.has_embedded_descriptions,
+                "feature_property_bags": set(self.feature_property_bags),
+                "str_table_snapshot": self.str_table._snapshot(),
+            },
+            "worksheets": [],
+        }
+
+        for worksheet in worksheets:
+            sheet_state = {
+                "worksheet": worksheet,
+                "drawing": worksheet.drawing,
+                "drawing_rels": dict(worksheet.drawing_rels),
+                "drawing_rels_id": worksheet.drawing_rels_id,
+                "vml_drawing_rels": dict(worksheet.vml_drawing_rels),
+                "vml_drawing_rels_id": worksheet.vml_drawing_rels_id,
+                "external_drawing_links": list(
+                    worksheet.external_drawing_links
+                ),
+                "external_vml_links": list(worksheet.external_vml_links),
+                "external_comment_links": list(
+                    worksheet.external_comment_links
+                ),
+                "external_hyper_links": list(
+                    worksheet.external_hyper_links
+                ),
+                "external_table_links": list(
+                    worksheet.external_table_links
+                ),
+                "external_background_links": list(
+                    worksheet.external_background_links
+                ),
+                "drawing_links": list(worksheet.drawing_links),
+                "vml_drawing_links": list(worksheet.vml_drawing_links),
+                "rel_count": worksheet.rel_count,
+                "hlink_count": worksheet.hlink_count,
+                "has_vml": worksheet.has_vml,
+                "has_header_vml": worksheet.has_header_vml,
+                "has_comments": worksheet.has_comments,
+                "vml_data_id": worksheet.vml_data_id,
+                "vml_shape_id": worksheet.vml_shape_id,
+                "vml_header_id": worksheet.vml_header_id,
+                "comments_list": list(worksheet.comments_list),
+                "table": {
+                    row: dict(row_data)
+                    for row, row_data in worksheet.table.items()
+                },
+                "hyperlinks": {
+                    row: dict(row_data)
+                    for row, row_data in worksheet.hyperlinks.items()
+                },
+                "comments": {
+                    row: dict(row_data)
+                    for row, row_data in worksheet.comments.items()
+                },
+                "batch_registry": worksheet._batch_registry._snapshot(),
+            }
+            state["worksheets"].append(sheet_state)
+
+        return state
+
+    def _restore_prepare_state(self, state):
+        # Restore workbook and worksheet preparation state captured before
+        # the failed store so the same workbook can be fixed and retried.
+        workbook_state = state["workbook"]
+        str_table_snapshot = workbook_state.pop("str_table_snapshot")
+        for key, value in workbook_state.items():
+            setattr(self, key, value)
+
+        # Restore the shared string table in place (the worksheets hold a
+        # reference to the same SharedStringTable object).
+        self.str_table._restore(str_table_snapshot)
+
+        for sheet_state in state["worksheets"]:
+            worksheet = sheet_state["worksheet"]
+            worksheet.drawing = sheet_state["drawing"]
+            worksheet.drawing_rels = sheet_state["drawing_rels"]
+            worksheet.drawing_rels_id = sheet_state["drawing_rels_id"]
+            worksheet.vml_drawing_rels = sheet_state["vml_drawing_rels"]
+            worksheet.vml_drawing_rels_id = sheet_state[
+                "vml_drawing_rels_id"
+            ]
+            worksheet.external_drawing_links = sheet_state[
+                "external_drawing_links"
+            ]
+            worksheet.external_vml_links = sheet_state["external_vml_links"]
+            worksheet.external_comment_links = sheet_state[
+                "external_comment_links"
+            ]
+            worksheet.external_hyper_links = sheet_state[
+                "external_hyper_links"
+            ]
+            worksheet.external_table_links = sheet_state[
+                "external_table_links"
+            ]
+            worksheet.external_background_links = sheet_state[
+                "external_background_links"
+            ]
+            worksheet.drawing_links = sheet_state["drawing_links"]
+            worksheet.vml_drawing_links = sheet_state["vml_drawing_links"]
+            worksheet.rel_count = sheet_state["rel_count"]
+            worksheet.hlink_count = sheet_state["hlink_count"]
+            worksheet.has_vml = sheet_state["has_vml"]
+            worksheet.has_header_vml = sheet_state["has_header_vml"]
+            worksheet.has_comments = sheet_state["has_comments"]
+            worksheet.vml_data_id = sheet_state["vml_data_id"]
+            worksheet.vml_shape_id = sheet_state["vml_shape_id"]
+            worksheet.vml_header_id = sheet_state["vml_header_id"]
+            worksheet.comments_list = sheet_state["comments_list"]
+            worksheet.table = defaultdict(dict, sheet_state["table"])
+            worksheet.hyperlinks = defaultdict(
+                dict, sheet_state["hyperlinks"]
+            )
+            worksheet.comments = defaultdict(dict, sheet_state["comments"])
+            worksheet._batch_registry._restore(sheet_state["batch_registry"])
 
     def _add_sheet(self, name, worksheet_class=None):
         # Utility for shared code in add_worksheet() and add_chartsheet().

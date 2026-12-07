@@ -416,6 +416,37 @@ file before overwriting it::
 
         break
 
+When the workbook is created from a filename the new XLSX file is assembled
+in a temporary file and only moved into place once it has been written
+completely. If ``close()`` raises an exception then any existing file at the
+target path is left byte-for-byte untouched, and a path that didn't exist
+before stays absent until the new file is fully written. That means the same
+Workbook object can be fixed and ``close()`` called again after an
+exception. For example, an ``EmptyChartSeries`` exception can be resolved by
+adding the missing series and retrying::
+
+    workbook = xlsxwriter.Workbook('report.xlsx')
+    worksheet = workbook.add_worksheet()
+    chart = workbook.add_chart({'type': 'line'})
+    worksheet.insert_chart('E2', chart)
+
+    try:
+        workbook.close()
+    except xlsxwriter.exceptions.EmptyChartSeries:
+        # The previous report.xlsx, if one existed, is still intact. Fix the
+        # chart, add any additional data and retry the same workbook.
+        chart.add_series({'values': '=Sheet1!$A$1:$A$2'})
+        worksheet.write('A2', 123)
+        workbook.close()
+
+Data written to the worksheets after the failed attempt is included in the
+retried file together with everything written before the failure. This also
+applies to workbooks opened with ``constant_memory`` and to a
+``FileCreateError`` caused, for example, by a directory blocking the target
+path: move the directory out of the way and call ``close()`` again.
+Workbooks writing to a file-like object instead of a filename don't use the
+temporary staging file but can be retried in the same way.
+
 The ``close()`` method can only write a file once. It doesn't behave like a
 save method and it cannot be called multiple times to write a file at
 different stages. If it is called more than once it will raise a

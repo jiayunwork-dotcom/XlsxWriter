@@ -3,7 +3,6 @@
 # A simple program demonstrating a check for exceptions when closing the file.
 #
 # SPDX-License-Identifier: BSD-2-Clause
-#
 # Copyright (c) 2013-2025, John McNamara, jmcnamara@cpan.org
 #
 import xlsxwriter
@@ -15,7 +14,9 @@ worksheet.write("A1", "Hello world")
 
 # Try to close() the file in a loop so that if there is an exception, such as
 # if the file is open in Excel, we can ask the user to close the file, and
-# try again to overwrite it.
+# try again to overwrite it. A failed close() doesn't truncate an existing
+# file and the same Workbook object can be closed again once the problem is
+# resolved.
 while True:
     try:
         workbook.close()

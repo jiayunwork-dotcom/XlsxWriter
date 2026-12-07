@@ -219,6 +219,11 @@ Raises::
     xlsxwriter.exceptions.EmptyChartSeries:
         Chart1 must contain at least one data series. See chart.add_series().
 
+The exception is raised before the target file is modified, so an existing
+xlsx file is left untouched. After adding the missing series (and any other
+required data) the same Workbook can be closed again, see the
+:func:`close()` documentation.
+
 
 Exception: DuplicateTableName
 -----------------------------
