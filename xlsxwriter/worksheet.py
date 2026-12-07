@@ -191,6 +191,44 @@ CellArrayFormulaTuple = namedtuple(
 )
 
 
+class RevocableBatchRegistry:
+    """Track batch ownership for the three revocable write APIs."""
+
+    __slots__ = (
+        "enabled",
+        "batch_names",
+        "revoked_batches",
+        "value_owners",
+        "link_owners",
+        "comment_owners",
+        "revoked_value_keys",
+    )
+
+    def __init__(self, enabled=False):
+        self.enabled = enabled
+        self.batch_names = set()
+        self.revoked_batches = set()
+        self.value_owners = {}
+        self.link_owners = {}
+        self.comment_owners = {}
+        self.revoked_value_keys = set()
+
+    @staticmethod
+    def validate_batch_name(batch):
+        if not isinstance(batch, str) or not batch:
+            raise ValueError("Batch name must be a non-empty string")
+        return batch
+
+
+# XML fragments in constant_memory row data.  Batch-tagged strings are always
+# written as inline strings and are the only cells filtered during revocation.
+_REVOCABLE_INLINE_CELL_RE = re.compile(
+    r'<c\b[^>]*\bt="inlineStr"[^>]*>.*?</c>', re.DOTALL
+)
+_REVOCABLE_CELL_REF_RE = re.compile(r'\br="([A-Z]+[0-9]+)"')
+_REVOCABLE_CELL_STYLE_RE = re.compile(r'\bs="([0-9]+)"')
+
+
 ###############################################################################
 #
 # Worksheet Class definition.
@@ -427,6 +465,12 @@ class Worksheet(xmlwriter.XMLwriter):
         self.ignore_write_string = False
         self.embedded_images = None
 
+        # Revocable batch support.  The registry is always present so internal
+        # calls can record ownership without feature checks at every site.
+        self.revocable_batches_enabled = False
+        self._batch_registry = RevocableBatchRegistry(False)
+        self._workbook = None
+
     # Utility function for writing different types of strings.
     def _write_token_as_string(self, token, row, col, *args):
         # Map the data to the appropriate write_*() method.
@@ -572,7 +616,9 @@ class Worksheet(xmlwriter.XMLwriter):
             raise TypeError(f"Unsupported type {type(token)} in write()")
 
     @convert_cell_args
-    def write_string(self, row, col, string, cell_format=None):
+    def write_string(
+        self, row, col, string, cell_format=None, *, batch=None
+    ):
         """
         Write a string to a worksheet cell.
 
@@ -581,6 +627,7 @@ class Worksheet(xmlwriter.XMLwriter):
             col:    The cell column (zero indexed).
             string: Cell data. Str.
             format: An optional cell Format object.
+            batch:  Optional keyword-only revocable batch name.
 
         Returns:
             0:  Success.
@@ -588,10 +635,15 @@ class Worksheet(xmlwriter.XMLwriter):
             -2: String truncated to 32k characters.
 
         """
-        return self._write_string(row, col, string, cell_format)
+        self._validate_batch(batch)
+        return self._write_string(
+            row, col, string, cell_format, batch=batch
+        )
 
     # Undecorated version of write_string().
-    def _write_string(self, row, col, string, cell_format=None):
+    def _write_string(
+        self, row, col, string, cell_format=None, batch=None
+    ):
         str_error = 0
 
         # Check that row and col are valid and store max and min values.
@@ -615,6 +667,7 @@ class Worksheet(xmlwriter.XMLwriter):
 
         # Store the cell data in the worksheet data table.
         self.table[row][col] = CellStringTuple(string_index, cell_format)
+        self._record_batch_owner("value", row, col, batch)
 
         return str_error
 
@@ -1207,7 +1260,17 @@ class Worksheet(xmlwriter.XMLwriter):
     # The hyperlink can be to a http, ftp, mail, internal sheet, or external
     # directory urls.
     @convert_cell_args
-    def write_url(self, row, col, url, cell_format=None, string=None, tip=None):
+    def write_url(
+        self,
+        row,
+        col,
+        url,
+        cell_format=None,
+        string=None,
+        tip=None,
+        *,
+        batch=None,
+    ):
         """
         Write a hyperlink to a worksheet cell.
 
@@ -1218,6 +1281,8 @@ class Worksheet(xmlwriter.XMLwriter):
             format: An optional cell Format object.
             string: An optional display string for the hyperlink.
             tip:    An optional tooltip.
+            batch:  Optional keyword-only revocable batch name.
+
         Returns:
             0:  Success.
             -1: Row or column is out of worksheet bounds.
@@ -1225,10 +1290,22 @@ class Worksheet(xmlwriter.XMLwriter):
             -3: URL longer than Excel limit of 255 characters.
             -4: Exceeds Excel limit of 65,530 urls per worksheet.
         """
-        return self._write_url(row, col, url, cell_format, string, tip)
+        self._validate_batch(batch)
+        return self._write_url(
+            row, col, url, cell_format, string, tip, batch=batch
+        )
 
     # Undecorated version of write_url().
-    def _write_url(self, row, col, url, cell_format=None, string=None, tip=None):
+    def _write_url(
+        self,
+        row,
+        col,
+        url,
+        cell_format=None,
+        string=None,
+        tip=None,
+        batch=None,
+    ):
         # Check that row and col are valid and store max and min values
         if self._check_dimensions(row, col):
             return -1
@@ -1280,10 +1357,13 @@ class Worksheet(xmlwriter.XMLwriter):
                 self._write_single_row(row)
 
             # Write the hyperlink string.
-            self._write_string(row, col, url.text, cell_format)
+            self._write_string(
+                row, col, url.text, cell_format, batch=batch
+            )
 
         # Store the hyperlink data in a separate structure.
         self.hyperlinks[row][col] = url
+        self._record_batch_owner("link", row, col, batch)
 
         return 0
 
@@ -1694,7 +1774,7 @@ class Worksheet(xmlwriter.XMLwriter):
         return 0
 
     @convert_cell_args
-    def write_comment(self, row, col, comment, options=None):
+    def write_comment(self, row, col, comment, options=None, *, batch=None):
         """
         Write a comment to a worksheet cell.
 
@@ -1703,6 +1783,7 @@ class Worksheet(xmlwriter.XMLwriter):
             col:     The cell column (zero indexed).
             comment: Cell comment. Str.
             options: Comment formatting options.
+            batch:   Optional keyword-only revocable batch name.
 
         Returns:
             0:  Success.
@@ -1710,6 +1791,8 @@ class Worksheet(xmlwriter.XMLwriter):
             -2: String longer than 32k characters.
 
         """
+        self._validate_batch(batch)
+
         # Check that row and col are valid and store max and min values
         if self._check_dimensions(row, col):
             return -1
@@ -1724,8 +1807,88 @@ class Worksheet(xmlwriter.XMLwriter):
         # Store the options of the cell comment, to process on file close.
         comment = CommentType(row, col, comment, options)
         self.comments[row][col] = comment
+        self._record_batch_owner("comment", row, col, batch)
 
         return 0
+
+    def revoke_batch(self, batch):
+        """
+        Revoke all current records written to this worksheet under ``batch``.
+
+        Batch names are case-sensitive and scoped to one worksheet.  Repeated
+        revocation of the same batch is harmless.
+
+        Args:
+            batch: Non-empty batch name previously used on this worksheet.
+
+        Returns:
+            None.
+
+        Raises:
+            ValueError: If revocable batches are disabled, the name is invalid,
+                the batch was never written to this worksheet, or the workbook
+                is already closed.  Repeated revocation of an active batch
+                returns None.
+        """
+        registry = self._batch_registry
+
+        if registry is None or not registry.enabled:
+            raise ValueError(
+                "revoke_batch() requires Workbook(..., "
+                "{'revocable_batches': True})"
+            )
+
+        RevocableBatchRegistry.validate_batch_name(batch)
+
+        if self._workbook is not None and self._workbook.fileclosed:
+            raise ValueError(
+                "Cannot revoke batch after Workbook.close() has completed"
+            )
+
+        if batch not in registry.batch_names:
+            raise ValueError(
+                f"Batch {batch!r} was not written to worksheet "
+                f"{self.name!r}"
+            )
+
+        registry.revoked_batches.add(batch)
+        return None
+
+    def _validate_batch(self, batch):
+        # Validate the optional keyword passed to the three batch-aware APIs.
+        if batch is None:
+            return None
+
+        registry = self._batch_registry
+
+        if registry is None or not registry.enabled:
+            raise ValueError(
+                "The batch keyword requires Workbook(..., "
+                "{'revocable_batches': True})"
+            )
+
+        RevocableBatchRegistry.validate_batch_name(batch)
+
+        if batch in registry.revoked_batches:
+            raise ValueError(f"Cannot write to revoked batch {batch!r}")
+
+        return batch
+
+    def _record_batch_owner(self, component, row, col, batch):
+        # Record the latest owner of one cell component.  A None batch means
+        # that a later non-batch write superseded any earlier batch record.
+        registry = self._batch_registry
+        if registry is None or not registry.enabled:
+            return
+
+        cell_key = row * self.xls_colmax + col
+        owners = getattr(registry, f"{component}_owners")
+
+        if batch is None:
+            owners.pop(cell_key, None)
+        else:
+            owners[cell_key] = batch
+            registry.batch_names.add(batch)
 
     def show_comments(self):
         """
@@ -4670,6 +4833,14 @@ class Worksheet(xmlwriter.XMLwriter):
         self.use_future_functions = init_data["use_future_functions"]
         self.embedded_images = init_data["embedded_images"]
 
+        self.revocable_batches_enabled = init_data.get(
+            "revocable_batches", False
+        )
+        self._batch_registry = RevocableBatchRegistry(
+            self.revocable_batches_enabled
+        )
+        self._workbook = init_data.get("workbook")
+
         if self.excel2003_style:
             self.original_row_height = 12.75
             self.default_row_height = 12.75
@@ -6247,16 +6418,160 @@ class Worksheet(xmlwriter.XMLwriter):
             # Rewind the filehandle that was used for temp row data.
             buff_size = 65536
             self.row_data_fh.seek(0)
-            data = self.row_data_fh.read(buff_size)
 
-            while data:
-                self.fh.write(data)
+            revoked_keys = self._batch_registry.revoked_value_keys
+            if revoked_keys:
+                self._copy_optimized_row_data_with_revocations(buff_size)
+            else:
                 data = self.row_data_fh.read(buff_size)
+
+                while data:
+                    self.fh.write(data)
+                    data = self.row_data_fh.read(buff_size)
 
             self.row_data_fh.close()
             os.unlink(self.row_data_filename)
 
             self._xml_end_tag("sheetData")
+
+    def _copy_optimized_row_data_with_revocations(self, buff_size):
+        # Stream the persisted row fragments and replace revoked inline-string
+        # cells with empty cells.  The row fragments are not parsed as a whole,
+        # so large constant_memory datasets retain their low-memory behavior.
+        row_fh = self.row_data_fh
+        output = self.fh
+        revoked_keys = self._batch_registry.revoked_value_keys
+        buffer = ""
+
+        while True:
+            chunk = row_fh.read(buff_size)
+            if not chunk:
+                break
+
+            buffer += chunk
+            last_end = 0
+
+            for match in _REVOCABLE_INLINE_CELL_RE.finditer(buffer):
+                output.write(buffer[last_end:match.start()])
+
+                cell_xml = match.group(0)
+                start_tag_end = cell_xml.find(">") + 1
+                start_tag = cell_xml[:start_tag_end]
+                ref_match = _REVOCABLE_CELL_REF_RE.search(start_tag)
+
+                if ref_match is None:
+                    output.write(cell_xml)
+                else:
+                    cell_ref = ref_match.group(1)
+                    row, col = xl_cell_to_rowcol(cell_ref)
+                    cell_key = row * self.xls_colmax + col
+
+                    if cell_key in revoked_keys and "<is><t" in cell_xml:
+                        # Only a plain write_string() inline cell carries the
+                        # simple <is><t> form. A later rich-string overwrite is
+                        # a different current value and must not be revoked.
+                        style_match = _REVOCABLE_CELL_STYLE_RE.search(
+                            start_tag
+                        )
+                        if style_match is not None:
+                            output.write(
+                                f'<c r="{cell_ref}" '
+                                f's="{style_match.group(1)}"/>'
+                            )
+                        else:
+                            output.write(f'<c r="{cell_ref}"/>')
+                    else:
+                        output.write(cell_xml)
+
+                last_end = match.end()
+
+            # Keep a possible incomplete cell at the end of the chunk.
+            buffer = buffer[last_end:]
+
+        output.write(buffer)
+
+    def _apply_revocable_batches(self):
+        # Apply the current revocation set to this worksheet's live records.
+        # Constant-memory row XML is filtered later while it is copied into
+        # the final sheet part.
+        registry = self._batch_registry
+
+        if registry is None or not registry.enabled:
+            return
+
+        revoked_batches = registry.revoked_batches
+        if not revoked_batches:
+            return
+
+        registry.revoked_value_keys = set()
+
+        # Values.  In non-constant mode the current cell record is available.
+        # In constant mode the owner keys identify persisted inline cells for
+        # the streaming XML filter.
+        for cell_key, batch in registry.value_owners.items():
+            if batch not in revoked_batches:
+                continue
+
+            row, col = divmod(cell_key, self.xls_colmax)
+
+            if self.constant_memory:
+                registry.revoked_value_keys.add(cell_key)
+                continue
+
+            row_data = self.table.get(row)
+            cell = row_data.get(col) if row_data is not None else None
+
+            if type(cell) is CellStringTuple:
+                if cell.format is None:
+                    del row_data[col]
+                else:
+                    # Clear the value but retain an explicit cell style.
+                    row_data[col] = CellBlankTuple(cell.format)
+
+                registry.revoked_value_keys.add(cell_key)
+
+        # Hyperlinks.  The worksheet XML and relationship parts are generated
+        # from this mapping, so deleting the current record removes the link,
+        # target and tooltip without leaving relationship entries behind.
+        for cell_key, batch in registry.link_owners.items():
+            if batch not in revoked_batches:
+                continue
+
+            row, col = divmod(cell_key, self.xls_colmax)
+            row_links = self.hyperlinks.get(row)
+
+            if row_links is not None and col in row_links:
+                del row_links[col]
+                if not row_links:
+                    del self.hyperlinks[row]
+
+        # Comments.  The comments XML and VML shapes are generated from the
+        # surviving comment mapping.
+        for cell_key, batch in registry.comment_owners.items():
+            if batch not in revoked_batches:
+                continue
+
+            row, col = divmod(cell_key, self.xls_colmax)
+            row_comments = self.comments.get(row)
+
+            if row_comments is not None and col in row_comments:
+                del row_comments[col]
+                if not row_comments:
+                    del self.comments[row]
+
+        has_surviving_comments = any(
+            bool(row_comments) for row_comments in self.comments.values()
+        )
+
+        if not has_surviving_comments:
+            self.has_comments = False
+            self.comments_list = []
+            self.external_comment_links = []
+
+            # VML is also used by form buttons.  Keep the VML part when such
+            # a button remains.
+            if self.has_vml and not self.buttons_list:
+                self.has_vml = False
 
     def _write_page_margins(self):
         # Write the <pageMargins> element.

@@ -42,7 +42,11 @@ from .format import Format
 from .packager import Packager
 from .sharedstrings import SharedStringTable
 from .utility import xl_cell_to_rowcol
-from .worksheet import Worksheet
+from .worksheet import (
+    CellRichStringTuple,
+    CellStringTuple,
+    Worksheet,
+)
 
 
 class Workbook(xmlwriter.XMLwriter):
@@ -81,6 +85,9 @@ class Workbook(xmlwriter.XMLwriter):
         self.default_date_format = options.get("default_date_format", None)
         self.constant_memory = options.get("constant_memory", False)
         self.in_memory = options.get("in_memory", False)
+        self.revocable_batches = bool(
+            options.get("revocable_batches", False)
+        )
         self.excel2003_style = options.get("excel2003_style", False)
         self.remove_timezone = options.get("remove_timezone", False)
         self.use_future_functions = options.get("use_future_functions", False)
@@ -741,6 +748,10 @@ class Workbook(xmlwriter.XMLwriter):
                 if sheet.vba_codename is None:
                     sheet.set_vba_name()
 
+        # Apply any batch revocations before the shared string table is
+        # compacted and before comments/hyperlinks are prepared.
+        self._prepare_revocable_batches()
+
         # Convert the SST strings data structure.
         self._prepare_sst_string_data()
 
@@ -837,6 +848,8 @@ class Workbook(xmlwriter.XMLwriter):
             "max_url_length": self.max_url_length,
             "use_future_functions": self.use_future_functions,
             "embedded_images": self.embedded_images,
+            "revocable_batches": self.revocable_batches,
+            "workbook": self,
         }
 
         worksheet._initialize(init_data)
@@ -1551,6 +1564,67 @@ class Workbook(xmlwriter.XMLwriter):
             return None, None
 
         return sheetname, [row_start, col_start, row_end, col_end]
+
+    def _prepare_revocable_batches(self):
+        # Apply sheet-local revocations and rebuild the global shared string
+        # table so revoked strings have no unreferenced SST entries.
+        worksheets = self.worksheets()
+
+        has_revocation = any(
+            getattr(worksheet, "_batch_registry", None) is not None
+            and worksheet._batch_registry.revoked_batches
+            for worksheet in worksheets
+        )
+
+        if not has_revocation:
+            return
+
+        for worksheet in worksheets:
+            worksheet._apply_revocable_batches()
+
+        self._rebuild_shared_string_table()
+
+    def _rebuild_shared_string_table(self):
+        # Rebuild the SST from the cells that survive revocation.  Old cell
+        # records store indices into the pre-revocation table; resolve those
+        # indices back to their strings and assign compact new indices.
+        old_table = self.str_table
+        old_index_to_string = {
+            index: string for string, index in old_table.string_table.items()
+        }
+        new_table = SharedStringTable()
+
+        for worksheet in self.worksheets():
+            for row_data in worksheet.table.values():
+                for col, cell in list(row_data.items()):
+                    cell_type = type(cell)
+
+                    if cell_type is CellStringTuple:
+                        original = old_index_to_string.get(cell.string)
+                        if original is None:
+                            continue
+
+                        new_index = new_table._get_shared_string_index(
+                            original
+                        )
+                        row_data[col] = cell._replace(string=new_index)
+
+                    elif cell_type is CellRichStringTuple:
+                        original = old_index_to_string.get(cell.string)
+                        if original is None:
+                            continue
+
+                        new_index = new_table._get_shared_string_index(
+                            original
+                        )
+                        row_data[col] = cell._replace(string=new_index)
+
+        self.str_table = new_table
+
+        # Worksheet objects normally use the workbook table only through the
+        # already-remapped cell indices, but keep the reference consistent.
+        for worksheet in self.worksheets():
+            worksheet.str_table = new_table
 
     def _prepare_sst_string_data(self):
         # Convert the SST string data from a dict to a list.
